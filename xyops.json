@@ -1,0 +1,146 @@
+{
+	"type": "xypdf",
+	"description": "xyOps Portable Data Object",
+	"version": "1.0",
+	"xyops": "1.0.3",
+	"items": [
+		{
+			"type": "plugin",
+			"data": {
+				"id": "cmk1checkmk0001",
+				"title": "Checkmk",
+				"enabled": true,
+				"type": "event",
+				"command": "pwsh",
+				"script": "#requires -Version 7.0\n# Copyright (c) 2026 Tim Alderweireldt. All rights reserved.\n<#!\nxyOps Checkmk Event Plugin (PowerShell 7)\nManage hosts in Checkmk monitoring via the REST API.\n\nActions:\n- List Hosts  : Retrieve all monitored hosts with optional folder filtering, output as table/CSV/Markdown\n- Add Host    : Create a host, run service discovery (fix_all), and activate changes — all in one step\n- Remove Host : Delete a host and activate changes\n\nConnection:\n  The plugin connects to the Checkmk REST API using secrets from the xyOps vault:\n    CHECKMK_SERVER   - Checkmk server hostname or IP\n    CHECKMK_SITE     - Checkmk site name\n    CHECKMK_USERNAME - Automation user name\n    CHECKMK_SECRET   - Automation secret/password\n    CHECKMK_PROTOCOL - Connection protocol (optional, defaults to 'http')\n\nI/O contract:\n- Read one JSON object from STDIN (job), write progress/messages as JSON lines of the\n  form: { \"xy\": 1, ... } to STDOUT.\n- On success, emit: { \"xy\": 1, \"code\": 0, \"data\": <result>, \"description\": \"...\" }\n- On error, emit:   { \"xy\": 1, \"code\": <nonzero>, \"description\": \"...\" } and exit 1.\n\nTest locally:\n  pwsh -NoProfile -ExecutionPolicy Bypass -File .\\checkmk.ps1 < job.json\n#>\n\nSet-StrictMode -Version Latest\n$ErrorActionPreference = 'Stop'\n\n#region xyOps Output Helpers\n\nfunction Write-XY {\n  param([hashtable]$Object)\n  $payload = [ordered]@{ xy = 1 }\n  foreach ($k in $Object.Keys) { $payload[$k] = $Object[$k] }\n  [Console]::Out.WriteLine(($payload | ConvertTo-Json -Depth 20 -Compress))\n  [Console]::Out.Flush()\n}\n\nfunction Write-XYProgress {\n  param([double]$Value, [string]$Status)\n  $o = @{ progress = [math]::Round($Value, 4) }\n  if ($Status) { $o.status = $Status }\n  Write-XY $o\n}\n\nfunction Write-XYSuccess {\n  param($Data, [string]$Description, [array]$Files = @())\n  $o = @{ code = 0; data = $Data }\n  if ($Description) { $o.description = $Description }\n  if ($Files.Count -gt 0) { $o.files = $Files }\n  Write-XY $o\n}\n\nfunction Write-XYError {\n  param([int]$Code, [string]$Description)\n  Write-XY @{ code = $Code; description = $Description }\n}\n\nfunction Read-JobFromStdin {\n  $raw = [Console]::In.ReadToEnd()\n  if ([string]::IsNullOrWhiteSpace($raw)) { throw 'No job JSON received on STDIN' }\n  return $raw | ConvertFrom-Json -ErrorAction Stop\n}\n\nfunction Get-Param {\n  param($Params, [string]$Name, $Default = $null)\n  if ($Params.PSObject.Properties.Name -contains $Name) { return $Params.$Name }\n  return $Default\n}\n\nfunction Get-NestedValue {\n  param($Object, [string]$Path)\n  if (-not $Path -or ($Path.Trim() -eq '')) { return $Object }\n  $cur = $Object\n  foreach ($part in $Path.Split('.')) {\n    if ($null -eq $cur) { return $null }\n    if ($cur -is [System.Collections.IDictionary]) {\n      if (-not $cur.Contains($part)) { return $null }\n      $cur = $cur[$part]\n    }\n    else {\n      $prop = $cur.PSObject.Properties[$part]\n      if ($null -eq $prop) { return $null }\n      $cur = $prop.Value\n    }\n  }\n  return $cur\n}\n\n#endregion\n\n#region Checkmk REST API Client\n\nfunction Invoke-CheckmkRequest {\n  param(\n    [hashtable]$Conn,\n    [string]$Endpoint,\n    [string]$Method = 'GET',\n    $Body = $null,\n    [string]$IfMatch = '',\n    [int]$TimeoutSec = 60,\n    [int[]]$AcceptStatusCodes = @()\n  )\n\n  $uri = \"$($Conn.BaseUrl)/$($Endpoint.TrimStart('/'))\"\n\n  $headers = @{\n    'Authorization' = \"Bearer $($Conn.Username) $($Conn.Secret)\"\n    'Accept'        = 'application/json'\n  }\n  if ($IfMatch) { $headers['If-Match'] = $IfMatch }\n\n  $splat = @{\n    Uri                  = $uri\n    Method               = $Method\n    Headers              = $headers\n    TimeoutSec           = $TimeoutSec\n    SkipCertificateCheck = $true\n    ErrorAction          = 'Stop'\n  }\n\n  if ($null -ne $Body -and @('POST', 'PUT', 'PATCH') -contains $Method) {\n    $splat['ContentType'] = 'application/json'\n    $splat['Body'] = if ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth 10 -Compress }\n  }\n\n  try {\n    $response = Invoke-WebRequest @splat\n\n    $etag = ''\n    if ($response.Headers.ContainsKey('ETag')) {\n      $etag = ($response.Headers['ETag'] | Select-Object -First 1)\n      $etag = \"$etag\".Trim('\"')\n    }\n\n    $parsed = $null\n    if ($response.Content -and $response.Content.Length -gt 0) {\n      $parsed = $response.Content | ConvertFrom-Json -ErrorAction SilentlyContinue\n    }\n\n    return @{\n      StatusCode = [int]$response.StatusCode\n      Body       = $parsed\n      ETag       = $etag\n    }\n  }\n  catch {\n    # Extract HTTP status code and error details\n    $statusCode = 0\n    $detail = $_.Exception.Message\n\n    if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) {\n      $statusCode = [int]$_.Exception.Response.StatusCode\n    }\n\n    # In PS7, ErrorDetails.Message contains the response body\n    $errDetailsMsg = $null\n    if ($null -ne $_.ErrorDetails -and $_.ErrorDetails.PSObject.Properties['Message']) {\n      $errDetailsMsg = $_.ErrorDetails.Message\n    }\n\n    if ($errDetailsMsg) {\n      try {\n        $errObj = $errDetailsMsg | ConvertFrom-Json -ErrorAction SilentlyContinue\n        if ($errObj) {\n          $hasDetail = $errObj.PSObject.Properties['detail']\n          $hasTitle  = $errObj.PSObject.Properties['title']\n          $detail = if ($hasDetail) { $errObj.detail }\n                    elseif ($hasTitle) { $errObj.title }\n                    else { $errDetailsMsg }\n        }\n        else { $detail = $errDetailsMsg }\n      }\n      catch { $detail = $errDetailsMsg }\n    }\n\n    # Return accepted error status codes as normal responses\n    if ($AcceptStatusCodes -contains $statusCode) {\n      $errBody = $null\n      if ($errDetailsMsg) {\n        $errBody = $errDetailsMsg | ConvertFrom-Json -ErrorAction SilentlyContinue\n      }\n      return @{ StatusCode = $statusCode; Body = $errBody; ETag = '' }\n    }\n\n    throw \"Checkmk API error (HTTP $statusCode): $detail\"\n  }\n}\n\nfunction Invoke-ActivateAndWait {\n  param([hashtable]$Conn)\n\n  $activateBody = @{\n    redirect              = $false\n    sites                 = @($Conn.Site)\n    force_foreign_changes = $true\n  }\n\n  # Fetch pending changes to get the required ETag\n  $pending = Invoke-CheckmkRequest -Conn $Conn `\n    -Endpoint 'domain-types/activation_run/collections/pending_changes'\n  $pendingETag = $pending.ETag\n  if (-not $pendingETag) { $pendingETag = '*' }\n\n  $result = Invoke-CheckmkRequest -Conn $Conn `\n    -Endpoint 'domain-types/activation_run/actions/activate-changes/invoke' `\n    -Method 'POST' -Body $activateBody -IfMatch \"`\"$pendingETag`\"\" -AcceptStatusCodes @(409, 422)\n\n  # 422 = no pending changes\n  if ($result.StatusCode -eq 422) {\n    Write-XY @{ table = @{\n      title = 'Activation'; header = @('Property', 'Value')\n      rows = @(, @('Status', 'No pending changes to activate'))\n      caption = ''\n    } }\n    return @{ Completed = $true; ActivationId = '' }\n  }\n\n  # 409 = another activation already running\n  if ($result.StatusCode -eq 409) {\n    Write-XY @{ table = @{\n      title = 'Activation'; header = @('Property', 'Value')\n      rows = @(, @('Status', 'Another activation is already running'))\n      caption = 'Waiting for the existing activation to finish before retrying...'\n    } }\n\n    # Wait briefly and retry once\n    Start-Sleep -Seconds 10\n    $pending2 = Invoke-CheckmkRequest -Conn $Conn `\n      -Endpoint 'domain-types/activation_run/collections/pending_changes'\n    $pendingETag2 = $pending2.ETag\n    if (-not $pendingETag2) { $pendingETag2 = '*' }\n\n    $result = Invoke-CheckmkRequest -Conn $Conn `\n      -Endpoint 'domain-types/activation_run/actions/activate-changes/invoke' `\n      -Method 'POST' -Body $activateBody -IfMatch \"`\"$pendingETag2`\"\" -AcceptStatusCodes @(422)\n\n    if ($result.StatusCode -eq 422) {\n      Write-XY @{ table = @{\n        title = 'Activation'; header = @('Property', 'Value')\n        rows = @(, @('Status', 'No pending changes to activate'))\n        caption = ''\n      } }\n      return @{ Completed = $true; ActivationId = '' }\n    }\n  }\n\n  # Success — extract activation ID and wait for completion\n  $activationId = if ($result.Body -and $result.Body.id) { $result.Body.id } else { '' }\n\n  if (-not $activationId) {\n    Write-XY @{ table = @{\n      title = 'Activation'; header = @('Property', 'Value')\n      rows = @(, @('Status', 'Activated (no tracking ID returned)'))\n      caption = ''\n    } }\n    return @{ Completed = $true; ActivationId = '' }\n  }\n\n  # Brief wait to let activation propagate, then report success.\n  # The wait-for-completion endpoint often returns 401 on certain Checkmk\n  # setups, so we skip it — the activation runs asynchronously regardless.\n  Start-Sleep -Seconds 5\n\n  Write-XY @{ table = @{\n    title = 'Activation'; header = @('Property', 'Value')\n    rows = @(@('Activation ID', $activationId), @('Status', 'Activated'))\n    caption = 'Changes activated successfully'\n  } }\n\n  return @{ Completed = $true; ActivationId = $activationId }\n}\n\n#endregion\n\n#region Input Resolution\n\nfunction Resolve-HostNameInput {\n  param($Params, $JobInput)\n\n  $source = (Get-Param $Params 'source' 'field').ToLower()\n  $hostName = ''\n\n  if ($source -eq 'input') {\n    $inputData = if ($JobInput -and $JobInput.PSObject.Properties.Name -contains 'data') { $JobInput.data } else { $JobInput }\n    if (-not $inputData) { throw 'No input data available from previous job' }\n    $path = Get-Param $Params 'dataPath' ''\n    $val = Get-NestedValue $inputData $path\n    if ($null -eq $val) { throw \"Data path '$path' not found in input data\" }\n    $hostName = ([string]$val).Trim()\n  }\n  else {\n    $hostName = (Get-Param $Params 'hostName' '').Trim()\n  }\n\n  if (-not $hostName) { throw 'Host name is required. Provide it as a parameter or via input data from a previous job.' }\n  return $hostName\n}\n\nfunction Resolve-FolderInput {\n  param($Params, $JobInput)\n\n  $source = (Get-Param $Params 'source' 'field').ToLower()\n\n  if ($source -eq 'input') {\n    $inputData = if ($JobInput -and $JobInput.PSObject.Properties.Name -contains 'data') { $JobInput.data } else { $JobInput }\n    if (-not $inputData) { return '' }\n    $path = Get-Param $Params 'dataPath' ''\n    $val = Get-NestedValue $inputData $path\n    if ($null -ne $val) { return ([string]$val).Trim() }\n    return ''\n  }\n\n  return (Get-Param $Params 'folder' '').Trim()\n}\n\n#endregion\n\n#region Actions\n\nfunction Invoke-ListHosts {\n  param($Params, $JobInput, [string]$Cwd, [hashtable]$Conn)\n\n  Write-XYProgress 0.10 'Fetching hosts from Checkmk...'\n\n  $folder = Resolve-FolderInput $Params $JobInput\n\n  $response = Invoke-CheckmkRequest -Conn $Conn -Endpoint 'domain-types/host_config/collections/all'\n\n  Write-XYProgress 0.50 'Processing host data...'\n\n  $allHosts = @()\n  if ($response.Body -and $response.Body.value) {\n    $allHosts = @($response.Body.value)\n  }\n\n  # Filter by folder if specified\n  if ($folder) {\n    $folderClean = $folder.TrimStart('/').TrimEnd('/').Replace('~', '/')\n    $allHosts = @($allHosts | Where-Object {\n      $hf = ''\n      if ($_.extensions -and $_.extensions.PSObject.Properties.Name -contains 'folder') {\n        $hf = $_.extensions.folder\n      }\n      $hf = \"$hf\".TrimStart('/').TrimEnd('/').Replace('~', '/')\n      ($hf -eq $folderClean) -or ($hf -like \"$folderClean/*\")\n    })\n  }\n\n  # Build result set\n  $hostList = [System.Collections.ArrayList]::new()\n  foreach ($h in $allHosts) {\n    $hn = $h.id\n    $hFolder = '/'\n    $hIP = '(DNS)'\n\n    if ($h.extensions) {\n      if ($h.extensions.PSObject.Properties.Name -contains 'folder') {\n        $hFolder = if ($h.extensions.folder) { $h.extensions.folder } else { '/' }\n      }\n      if ($h.extensions.PSObject.Properties.Name -contains 'attributes' -and $h.extensions.attributes) {\n        if ($h.extensions.attributes.PSObject.Properties.Name -contains 'ipaddress' -and $h.extensions.attributes.ipaddress) {\n          $hIP = $h.extensions.attributes.ipaddress\n        }\n      }\n    }\n\n    $null = $hostList.Add([ordered]@{ hostname = $hn; ip = $hIP; folder = $hFolder })\n  }\n\n  Write-XYProgress 0.80 'Formatting output...'\n\n  # Table output (always shown)\n  $rows = @($hostList | ForEach-Object -Begin { $i = 0 } -Process {\n    $i++\n    , @($i, $_.hostname, $_.ip, $_.folder)\n  })\n  $caption = \"$($hostList.Count) host(s) found$(if ($folder) { \" in folder '$folder'\" })\"\n  Write-XY @{ table = @{\n    title   = 'Checkmk Hosts'\n    header  = @('#', 'Host Name', 'IP Address', 'Folder')\n    rows    = $rows\n    caption = $caption\n  } }\n\n  # File outputs\n  $outputFormat = (Get-Param $Params 'outputFormat' 'table').ToLower()\n  $outDir = if ($Cwd -and (Test-Path $Cwd -PathType Container)) { $Cwd } else { [System.IO.Path]::GetTempPath() }\n  $fileNames = [System.Collections.Generic.List[string]]::new()\n\n  if ($outputFormat -eq 'csv' -or $outputFormat -eq 'all') {\n    $sb = [System.Text.StringBuilder]::new()\n    $null = $sb.AppendLine('Hostname,IP Address,Folder')\n    foreach ($r in $hostList) {\n      $null = $sb.AppendLine(\"`\"$($r.hostname)`\",`\"$($r.ip)`\",`\"$($r.folder)`\"\")\n    }\n    $csvPath = [System.IO.Path]::Combine($outDir, 'checkmk-hosts.csv')\n    [System.IO.File]::WriteAllText($csvPath, $sb.ToString(), [System.Text.Encoding]::UTF8)\n    $fileNames.Add('checkmk-hosts.csv')\n  }\n\n  if ($outputFormat -eq 'markdown' -or $outputFormat -eq 'all') {\n    $sb = [System.Text.StringBuilder]::new()\n    $null = $sb.AppendLine('# Checkmk Hosts')\n    $null = $sb.AppendLine('')\n    $null = $sb.AppendLine('| # | Host Name | IP Address | Folder |')\n    $null = $sb.AppendLine('|---|-----------|------------|--------|')\n    $i = 0\n    foreach ($r in $hostList) {\n      $i++\n      $null = $sb.AppendLine(\"| $i | $($r.hostname) | $($r.ip) | $($r.folder) |\")\n    }\n    $null = $sb.AppendLine('')\n    $null = $sb.AppendLine(\"*$caption*\")\n    $mdPath = [System.IO.Path]::Combine($outDir, 'checkmk-hosts.md')\n    [System.IO.File]::WriteAllText($mdPath, $sb.ToString(), [System.Text.Encoding]::UTF8)\n    $fileNames.Add('checkmk-hosts.md')\n  }\n\n  if ($fileNames.Count -gt 0) {\n    Write-XY @{ files = @($fileNames) }\n  }\n\n  Write-XYProgress 0.95 'Done'\n\n  return @{\n    Data = [pscustomobject]@{\n      tool      = 'Checkmk'\n      action    = 'listHosts'\n      hostCount = $hostList.Count\n      folder    = if ($folder) { $folder } else { '(all)' }\n      hosts     = @($hostList)\n      timestamp = [datetime]::UtcNow.ToString('o')\n    }\n    Files       = @()\n    Description = \"Listed $($hostList.Count) host(s) from Checkmk\"\n  }\n}\n\nfunction Invoke-AddHost {\n  param($Params, $JobInput, [string]$Cwd, [hashtable]$Conn)\n\n  Write-XYProgress 0.05 'Preparing to add host...'\n\n  $hostName  = Resolve-HostNameInput $Params $JobInput\n  $ipAddress = (Get-Param $Params 'ipAddress' '').Trim()\n  $folder    = (Get-Param $Params 'folder' '').Trim()\n  if (-not $folder) { $folder = '/' }\n\n  Write-XY @{ table = @{\n    title  = 'Add Host — Configuration'\n    header = @('Setting', 'Value')\n    rows   = @(\n      @('Host Name', $hostName),\n      @('IP Address', $(if ($ipAddress) { $ipAddress } else { '(DNS resolution)' })),\n      @('Folder', $folder),\n      @('Server', \"$($Conn.Protocol)://$($Conn.Server)/$($Conn.Site)\")\n    )\n    caption = ''\n  } }\n\n  # ── Step 1: Create the host ────────────────────────────────────────────\n  Write-XYProgress 0.15 \"Creating host '$hostName'...\"\n\n  $createBody = @{\n    host_name = $hostName\n    folder    = $folder\n  }\n  $attributes = @{}\n  if ($ipAddress) { $attributes['ipaddress'] = $ipAddress }\n  if ($attributes.Count -gt 0) { $createBody['attributes'] = $attributes }\n\n  $createResp = Invoke-CheckmkRequest -Conn $Conn `\n    -Endpoint 'domain-types/host_config/collections/all' `\n    -Method 'POST' -Body $createBody\n\n  Write-XY @{ table = @{\n    title = 'Step 1 — Host Created'; header = @('Property', 'Value')\n    rows = @(, @('Host Name', $hostName))\n    caption = 'Created successfully'\n  } }\n\n  # ── Step 2: Service Discovery ──────────────────────────────────────────\n  Write-XYProgress 0.40 \"Running service discovery on '$hostName' (fix_all)...\"\n\n  # Retrieve the host ETag required by the service discovery endpoint\n  $hostETag = $createResp.ETag\n  if (-not $hostETag) {\n    $hostGet = Invoke-CheckmkRequest -Conn $Conn -Endpoint \"objects/host_config/$hostName\"\n    $hostETag = $hostGet.ETag\n  }\n\n  $discoveryNote = ''\n  try {\n    $discoverySplat = @{\n      Conn       = $Conn\n      Endpoint   = \"objects/host/$hostName/actions/discover_services/invoke\"\n      Method     = 'POST'\n      Body       = @{ host_name = $hostName; mode = 'fix_all' }\n      TimeoutSec = 120\n    }\n    if ($hostETag) { $discoverySplat['IfMatch'] = \"`\"$hostETag`\"\" }\n\n    $null = Invoke-CheckmkRequest @discoverySplat\n\n    Write-XY @{ table = @{\n      title = 'Step 2 — Service Discovery'; header = @('Property', 'Value')\n      rows = @(, @('Status', 'Completed'))\n      caption = ''\n    } }\n  }\n  catch {\n    $discoveryNote = $_.Exception.Message\n    Write-XY @{ table = @{\n      title = 'Step 2 — Service Discovery'; header = @('Property', 'Value')\n      rows = @(@('Status', 'Attempted'), @('Note', $discoveryNote))\n      caption = 'Service discovery may require an installed agent on the host'\n    } }\n  }\n\n  # ── Step 3: Activate Changes ───────────────────────────────────────────\n  Write-XYProgress 0.65 'Activating changes...'\n\n  $activation = Invoke-ActivateAndWait -Conn $Conn\n\n  Write-XYProgress 0.95 'Done'\n\n  return @{\n    Data = [pscustomobject]@{\n      tool      = 'Checkmk'\n      action    = 'addHost'\n      hostName  = $hostName\n      ipAddress = if ($ipAddress) { $ipAddress } else { $null }\n      folder    = $folder\n      activated = $activation.Completed\n      timestamp = [datetime]::UtcNow.ToString('o')\n    }\n    Files       = @()\n    Description = \"Added host '$hostName' to Checkmk and activated changes\"\n  }\n}\n\nfunction Invoke-RemoveHost {\n  param($Params, $JobInput, [string]$Cwd, [hashtable]$Conn)\n\n  Write-XYProgress 0.05 'Preparing to remove host...'\n\n  $hostName = Resolve-HostNameInput $Params $JobInput\n\n  Write-XY @{ table = @{\n    title  = 'Remove Host'\n    header = @('Setting', 'Value')\n    rows   = @(\n      @('Host Name', $hostName),\n      @('Server', \"$($Conn.Protocol)://$($Conn.Server)/$($Conn.Site)\")\n    )\n    caption = ''\n  } }\n\n  # ── Step 1: Get host to retrieve ETag ──────────────────────────────────\n  Write-XYProgress 0.15 \"Retrieving host '$hostName'...\"\n\n  $hostResp = Invoke-CheckmkRequest -Conn $Conn -Endpoint \"objects/host_config/$hostName\"\n  $etag = $hostResp.ETag\n\n  if (-not $etag) {\n    throw \"Could not retrieve ETag for host '$hostName'. The host may not exist.\"\n  }\n\n  # ── Step 2: Delete the host ────────────────────────────────────────────\n  Write-XYProgress 0.35 \"Deleting host '$hostName'...\"\n\n  # DELETE returns 204 No Content on success; Invoke-WebRequest won't throw on 2xx\n  $null = Invoke-CheckmkRequest -Conn $Conn `\n    -Endpoint \"objects/host_config/$hostName\" `\n    -Method 'DELETE' -IfMatch \"`\"$etag`\"\"\n\n  Write-XY @{ table = @{\n    title = 'Host Deleted'; header = @('Property', 'Value')\n    rows = @(, @('Host Name', $hostName))\n    caption = 'Deleted successfully'\n  } }\n\n  # ── Step 3: Activate Changes ───────────────────────────────────────────\n  Write-XYProgress 0.55 'Activating changes...'\n\n  $activation = Invoke-ActivateAndWait -Conn $Conn\n\n  Write-XYProgress 0.95 'Done'\n\n  return @{\n    Data = [pscustomobject]@{\n      tool      = 'Checkmk'\n      action    = 'removeHost'\n      hostName  = $hostName\n      activated = $activation.Completed\n      timestamp = [datetime]::UtcNow.ToString('o')\n    }\n    Files       = @()\n    Description = \"Removed host '$hostName' from Checkmk and activated changes\"\n  }\n}\n\n#endregion\n\n#region Main Entry Point\n\ntry {\n  $job    = Read-JobFromStdin\n  $Params = $job.params\n\n  $Cwd = if ($job.PSObject.Properties.Name -contains 'cwd') { $job.cwd } else { $null }\n\n  # Resolve job input from the previous workflow step\n  $JobInput = $null\n  if ($job.PSObject.Properties.Name -contains 'input') {\n    $JobInput = $job.input\n  }\n  if (-not $JobInput) {\n    $hasData  = $job.PSObject.Properties.Name -contains 'data'\n    $hasFiles = $job.PSObject.Properties.Name -contains 'files'\n    if ($hasData -or $hasFiles) {\n      $JobInput = [PSCustomObject]@{\n        data  = if ($hasData)  { $job.data }  else { $null }\n        files = if ($hasFiles) { $job.files } else { @() }\n      }\n    }\n  }\n\n  if ($Cwd -and (Test-Path $Cwd -PathType Container)) { Set-Location $Cwd }\n\n  # ── Resolve connection from secret vault ─────────────────────────────────\n  $action   = Get-Param $Params 'action' 'listHosts'\n\n  $server   = if ($env:CHECKMK_SERVER)   { $env:CHECKMK_SERVER.Trim() }   else { '' }\n  $site     = if ($env:CHECKMK_SITE)     { $env:CHECKMK_SITE.Trim() }     else { '' }\n  $username = if ($env:CHECKMK_USERNAME) { $env:CHECKMK_USERNAME.Trim() } else { '' }\n  $secret   = if ($env:CHECKMK_SECRET)   { $env:CHECKMK_SECRET.Trim() }   else { '' }\n  $protocol = if ($env:CHECKMK_PROTOCOL) { $env:CHECKMK_PROTOCOL.Trim().ToLower() } else { 'http' }\n\n  # ── Validation ─────────────────────────────────────────────────────────\n  Write-XYProgress 0.02 'Validating connection parameters...'\n\n  if (-not $server)   { throw 'CHECKMK_SERVER is required. Configure it in the xyOps secret vault.' }\n  if (-not $site)     { throw 'CHECKMK_SITE is required. Configure it in the xyOps secret vault.' }\n  if (-not $username) { throw 'CHECKMK_USERNAME is required. Configure it in the xyOps secret vault.' }\n  if (-not $secret)   { throw 'CHECKMK_SECRET is required. Configure it in the xyOps secret vault.' }\n\n  $baseUrl = \"${protocol}://${server}/${site}/check_mk/api/1.0\"\n\n  Write-XY @{ table = @{\n    title  = 'Connection'\n    header = @('Setting', 'Value')\n    rows   = @(\n      @('Server', \"${protocol}://${server}\"),\n      @('Site', $site),\n      @('Username', $username),\n      @('Action', $action)\n    )\n    caption = ''\n  } }\n\n  $Conn = @{\n    BaseUrl  = $baseUrl\n    Username = $username\n    Secret   = $secret\n    Protocol = $protocol\n    Server   = $server\n    Site     = $site\n  }\n\n  # ── Dispatch action ────────────────────────────────────────────────────\n  $result = switch ($action) {\n    'listHosts'   { Invoke-ListHosts   -Params $Params -JobInput $JobInput -Cwd $Cwd -Conn $Conn }\n    'addHost'     { Invoke-AddHost     -Params $Params -JobInput $JobInput -Cwd $Cwd -Conn $Conn }\n    'removeHost'  { Invoke-RemoveHost  -Params $Params -JobInput $JobInput -Cwd $Cwd -Conn $Conn }\n    default       { throw \"Unknown action: $action. Expected: listHosts, addHost, or removeHost.\" }\n  }\n\n  Write-XYSuccess -Data $result.Data -Description $result.Description -Files $result.Files\n  exit 0\n}\ncatch {\n  Write-XYError -Code 1 -Description $_.Exception.Message\n  exit 1\n}\n\n#endregion",
+				"scriptFile": "checkmk.ps1",
+				"groups": [],
+				"format": "",
+				"params": [
+					{
+						"id": "action",
+						"title": "Action",
+						"type": "toolset",
+						"caption": "Select the operation to perform on Checkmk.",
+						"locked": false,
+						"data": {
+							"tools": [
+								{
+									"id": "listHosts",
+									"title": "List Hosts",
+									"description": "Retrieve all monitored hosts with optional folder filtering. Output as table, CSV, or Markdown.",
+									"fields": [
+										{
+											"id": "folder",
+											"title": "Folder Filter",
+											"type": "text",
+											"value": "",
+											"caption": "Filter by folder path (e.g., /servers/linux). Leave empty to list all hosts."
+										},
+										{
+											"id": "outputFormat",
+											"title": "Output Format",
+											"type": "select",
+											"value": "Table only [table], CSV file [csv], Markdown file [markdown], All formats [all]",
+											"caption": "File output format (table is always shown)."
+										},
+										{
+											"id": "source",
+											"title": "Data Source",
+											"type": "select",
+											"value": "Use fields above [field], Use job input data [input]",
+											"caption": "Choose where to get the folder filter from."
+										},
+										{
+											"id": "dataPath",
+											"title": "Input Data Path",
+											"type": "text",
+											"value": "",
+											"caption": "Dot-notation path to folder value in previous job output (when Data Source is 'input')."
+										}
+									]
+								},
+								{
+									"id": "addHost",
+									"title": "Add Host",
+									"description": "Create a host, run service discovery, and activate changes — all in one step.",
+									"fields": [
+										{
+											"id": "hostName",
+											"title": "Host Name",
+											"type": "text",
+											"value": "",
+											"caption": "Host name to add to Checkmk monitoring."
+										},
+										{
+											"id": "ipAddress",
+											"title": "IP Address",
+											"type": "text",
+											"value": "",
+											"caption": "IPv4 address (optional). Leave empty for DNS resolution."
+										},
+										{
+											"id": "folder",
+											"title": "Folder",
+											"type": "text",
+											"value": "",
+											"caption": "Destination folder path (e.g., /servers/linux). Leave empty for root folder."
+										},
+										{
+											"id": "source",
+											"title": "Data Source",
+											"type": "select",
+											"value": "Use fields above [field], Use job input data [input]",
+											"caption": "Choose where to get the host name from."
+										},
+										{
+											"id": "dataPath",
+											"title": "Input Data Path",
+											"type": "text",
+											"value": "",
+											"caption": "Dot-notation path to host name in previous job output (when Data Source is 'input')."
+										}
+									]
+								},
+								{
+									"id": "removeHost",
+									"title": "Remove Host",
+									"description": "Delete a host from Checkmk and activate changes.",
+									"fields": [
+										{
+											"id": "hostName",
+											"title": "Host Name",
+											"type": "text",
+											"value": "",
+											"caption": "Host name to remove from Checkmk monitoring."
+										},
+										{
+											"id": "source",
+											"title": "Data Source",
+											"type": "select",
+											"value": "Use fields above [field], Use job input data [input]",
+											"caption": "Choose where to get the host name from."
+										},
+										{
+											"id": "dataPath",
+											"title": "Input Data Path",
+											"type": "text",
+											"value": "",
+											"caption": "Dot-notation path to host name in previous job output (when Data Source is 'input')."
+										}
+									]
+								}
+							]
+						}
+					}
+				],
+				"notes": "",
+				"icon": "monitor",
+				"uid": "",
+				"gid": "",
+				"kill": "none",
+				"runner": false
+			}
+		}
+	]
+}

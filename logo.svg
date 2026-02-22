@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg3" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#8E2DE2;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#4A00E0;stop-opacity:1" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#bg3)" rx="80"/>
+  <text x="256" y="100" font-family="Arial, sans-serif" font-size="88" font-weight="bold" fill="#FFFFFF" text-anchor="middle">Checkmk</text>
+  <polygon points="256,130 370,196 370,328 256,394 142,328 142,196" fill="white" opacity="0.15" stroke="white" stroke-width="3"/>
+  <polygon points="256,150 350,206 350,318 256,374 162,318 162,206" fill="white" opacity="0.9"/>
+  
+  <!-- Official Checkmk icon (from docs.checkmk.com) -->
+  <g transform="translate(176, 182) scale(0.2)">
+    <path fill="#6B20B0" d="M182.5,295.6v127.5l156.3-101v262.9l61.6,35.6l61.6-35.6V322.1l156.2,101V295.6L400.4,159L182.5,295.6z M400.4,16l331.9,192v384L400.4,784L68.5,592V208L400.4,16z"/>
+  </g>
+</svg>
